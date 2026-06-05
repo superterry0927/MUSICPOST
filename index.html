@@ -1,0 +1,383 @@
+<!DOCTYPE html>
+<html lang="zh-TW">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>定時音樂播放器</title>
+    <!-- Tailwind CSS -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <!-- React & ReactDOM -->
+    <script src="https://unpkg.com/react@18/umd/react.production.min.js" crossorigin></script>
+    <script src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js" crossorigin></script>
+    <!-- Babel for JSX -->
+    <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+    
+    <style>
+        body {
+            font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
+            background-color: #f1f5f9;
+        }
+        /* 隱藏捲軸但保持可捲動 */
+        .no-scrollbar::-webkit-scrollbar {
+            display: none;
+        }
+        .no-scrollbar {
+            -ms-overflow-style: none;
+            scrollbar-width: none;
+        }
+    </style>
+</head>
+<body>
+    <div id="root"></div>
+
+    <script type="text/babel">
+        const { useState, useEffect, useRef } = React;
+
+        // 判斷當前時間是否在區間內 (支援跨日，例如 23:00 ~ 01:00)
+        const isTimeInInterval = (currentTime, start, end) => {
+            if (!start || !end) return false;
+            if (start <= end) {
+                return currentTime >= start && currentTime <= end;
+            } else {
+                return currentTime >= start || currentTime <= end;
+            }
+        };
+
+        // 取得當前時間字串 HH:MM
+        const getCurrentHM = () => {
+            const now = new Date();
+            return now.getHours().toString().padStart(2, '0') + ':' + 
+                   now.getMinutes().toString().padStart(2, '0');
+        };
+
+        // --- UI 元件：圖示 ---
+        const IconTrash = () => (
+            <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M3 6h18"></path><path d="M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6"></path><path d="M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2"></path></svg>
+        );
+        const IconPlus = () => (
+            <svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><line x1="12" y1="5" x2="12" y2="19"></line><line x1="5" y1="12" x2="19" y2="12"></line></svg>
+        );
+        const IconMusic = () => (
+            <svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M9 18V5l12-2v13"></path><circle cx="6" cy="18" r="3"></circle><circle cx="18" cy="16" r="3"></circle></svg>
+        );
+        const IconPlay = () => (
+            <svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><polygon points="5 3 19 12 5 21 5 3"></polygon></svg>
+        );
+        const IconStop = () => (
+            <svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><rect x="3" y="3" width="18" height="18" rx="2" ry="2"></rect></svg>
+        );
+
+        const App = () => {
+            const [songs, setSongs] = useState([]);
+            const [intervals, setIntervals] = useState([{ id: Date.now(), start: '08:00', end: '09:00' }]);
+            const [serviceActive, setServiceActive] = useState(false);
+            const [currentTimeStr, setCurrentTimeStr] = useState(getCurrentHM());
+            const [nowPlayingName, setNowPlayingName] = useState(null);
+            const [systemStatus, setSystemStatus] = useState("服務未啟動");
+
+            // 音訊與播放狀態 (使用 useRef 避免閉包舊狀態問題)
+            const audioRef = useRef(new Audio());
+            const stateRef = useRef({
+                songs: [],
+                intervals: [],
+                serviceActive: false,
+                isPlayingSequence: false,
+                currentSongIndex: 0,
+                playCountForCurrentSong: 0
+            });
+
+            // 同步 React state 到 ref，確保計時器能拿到最新資料
+            useEffect(() => {
+                stateRef.current.songs = songs;
+                stateRef.current.intervals = intervals;
+                stateRef.current.serviceActive = serviceActive;
+            }, [songs, intervals, serviceActive]);
+
+            // 核心播放邏輯
+            const playNext = () => {
+                const state = stateRef.current;
+                
+                // 安全檢查：若未啟動、清單為空，則停止
+                if (!state.serviceActive || state.songs.length === 0) {
+                    stopPlayback();
+                    return;
+                }
+
+                const currentSong = state.songs[state.currentSongIndex];
+                
+                // 如果目前歌曲還沒達到目標播放次數
+                if (state.playCountForCurrentSong < currentSong.targetPlays) {
+                    audioRef.current.src = currentSong.url;
+                    audioRef.current.play().catch(e => console.log("播放失敗:", e));
+                    setNowPlayingName(`${currentSong.name} (第 ${state.playCountForCurrentSong + 1}/${currentSong.targetPlays} 次)`);
+                    state.playCountForCurrentSong++;
+                } else {
+                    // 這首歌播放完畢，換下一首
+                    state.playCountForCurrentSong = 0;
+                    state.currentSongIndex++;
+                    
+                    // 如果整個清單都播完了，重新回到第一首繼續循環 (只要還在時間區段內)
+                    if (state.currentSongIndex >= state.songs.length) {
+                        state.currentSongIndex = 0;
+                    }
+                    // 遞迴呼叫處理下一首
+                    playNext();
+                }
+            };
+
+            const stopPlayback = () => {
+                const state = stateRef.current;
+                audioRef.current.pause();
+                audioRef.current.currentTime = 0;
+                state.isPlayingSequence = false;
+                state.currentSongIndex = 0;
+                state.playCountForCurrentSong = 0;
+                setNowPlayingName(null);
+            };
+
+            // 設定音訊結束時的監聽器
+            useEffect(() => {
+                const audio = audioRef.current;
+                const handleEnded = () => {
+                    playNext();
+                };
+                audio.addEventListener('ended', handleEnded);
+                return () => {
+                    audio.removeEventListener('ended', handleEnded);
+                };
+            }, []);
+
+            // 系統時鐘與區段判定 (每秒檢查一次)
+            useEffect(() => {
+                const timer = setInterval(() => {
+                    const hm = getCurrentHM();
+                    setCurrentTimeStr(hm);
+
+                    const state = stateRef.current;
+                    
+                    // 判斷目前時間是否在任何一個設定的區段內
+                    let isInsideAnyInterval = false;
+                    for (const inv of state.intervals) {
+                        if (isTimeInInterval(hm, inv.start, inv.end)) {
+                            isInsideAnyInterval = true;
+                            break;
+                        }
+                    }
+
+                    if (state.serviceActive) {
+                        if (isInsideAnyInterval) {
+                            setSystemStatus("區間內：播放中");
+                            // 如果在區間內且尚未開始播放，則啟動播放序列
+                            if (!state.isPlayingSequence && state.songs.length > 0) {
+                                state.isPlayingSequence = true;
+                                state.currentSongIndex = 0;
+                                state.playCountForCurrentSong = 0;
+                                playNext();
+                            }
+                        } else {
+                            setSystemStatus("區間外：待命中");
+                            // 如果不在區間內但正在播放，則強制停止
+                            if (state.isPlayingSequence) {
+                                stopPlayback();
+                            }
+                        }
+                    } else {
+                        setSystemStatus("服務未啟動");
+                        if (state.isPlayingSequence) {
+                            stopPlayback();
+                        }
+                    }
+
+                }, 1000);
+
+                return () => clearInterval(timer);
+            }, []);
+
+            // --- 處理使用者操作 ---
+            const handleFileChange = (e) => {
+                const files = Array.from(e.target.files);
+                const newSongs = files.map(file => ({
+                    id: Math.random().toString(36).substr(2, 9),
+                    name: file.name,
+                    file: file,
+                    url: URL.createObjectURL(file),
+                    targetPlays: 1 // 預設播放 1 次
+                }));
+                setSongs(prev => [...prev, ...newSongs]);
+                e.target.value = ''; // 重置 input
+            };
+
+            const updateSongPlays = (id, newCount) => {
+                const count = Math.max(1, parseInt(newCount) || 1);
+                setSongs(songs.map(song => song.id === id ? { ...song, targetPlays: count } : song));
+            };
+
+            const removeSong = (id) => {
+                setSongs(songs.filter(song => song.id !== id));
+            };
+
+            const addInterval = () => {
+                setIntervals([...intervals, { id: Date.now(), start: '12:00', end: '13:00' }]);
+            };
+
+            const updateInterval = (id, field, value) => {
+                setIntervals(intervals.map(inv => inv.id === id ? { ...inv, [field]: value } : inv));
+            };
+
+            const removeInterval = (id) => {
+                setIntervals(intervals.filter(inv => inv.id !== id));
+            };
+
+            const toggleService = () => {
+                if (!serviceActive && songs.length === 0) {
+                    alert("請先載入至少一首 MP3 音樂！");
+                    return;
+                }
+                setServiceActive(!serviceActive);
+            };
+
+            return (
+                <div className="max-w-4xl mx-auto p-4 md:p-8 space-y-6">
+                    {/* Header */}
+                    <div className="flex flex-col md:flex-row justify-between items-start md:items-center bg-white p-6 rounded-2xl shadow-sm border border-slate-100">
+                        <div>
+                            <h1 className="text-3xl font-bold text-slate-800 tracking-tight">定時音樂播放器</h1>
+                            <p className="text-slate-500 mt-1">設定時間區段與播放次數，系統將自動為您播放</p>
+                        </div>
+                        <div className="mt-4 md:mt-0 flex items-center space-x-6">
+                            <div className="text-center">
+                                <div className="text-sm text-slate-400">系統時間</div>
+                                <div className="text-3xl font-mono font-bold text-blue-600">{currentTimeStr}</div>
+                            </div>
+                            <button 
+                                onClick={toggleService}
+                                className={`flex items-center space-x-2 px-6 py-3 rounded-xl font-bold text-white transition-all shadow-md ${
+                                    serviceActive ? 'bg-red-500 hover:bg-red-600' : 'bg-emerald-500 hover:bg-emerald-600'
+                                }`}
+                            >
+                                {serviceActive ? <IconStop /> : <IconPlay />}
+                                <span>{serviceActive ? '停止服務' : '啟動服務'}</span>
+                            </button>
+                        </div>
+                    </div>
+
+                    <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
+                        
+                        {/* 左欄：音樂清單設定 */}
+                        <div className="bg-white p-6 rounded-2xl shadow-sm border border-slate-100">
+                            <div className="flex justify-between items-center mb-4">
+                                <h2 className="text-xl font-bold text-slate-800 flex items-center">
+                                    <IconMusic />
+                                    <span className="ml-2">音樂清單與次數</span>
+                                </h2>
+                                <label className="cursor-pointer bg-blue-50 text-blue-600 px-4 py-2 rounded-lg font-semibold hover:bg-blue-100 transition-colors">
+                                    載入 MP3
+                                    <input type="file" accept="audio/mpeg, audio/mp3" multiple className="hidden" onChange={handleFileChange} />
+                                </label>
+                            </div>
+                            
+                            {songs.length === 0 ? (
+                                <div className="text-center py-10 border-2 border-dashed border-slate-200 rounded-xl text-slate-400">
+                                    尚無音樂，請點擊上方按鈕載入本機 MP3 檔案。
+                                </div>
+                            ) : (
+                                <div className="space-y-3 max-h-96 overflow-y-auto pr-2 no-scrollbar">
+                                    {songs.map((song, index) => (
+                                        <div key={song.id} className="flex items-center justify-between p-3 bg-slate-50 rounded-xl border border-slate-100">
+                                            <div className="flex-1 truncate pr-4">
+                                                <div className="font-semibold text-slate-700 truncate">{index + 1}. {song.name}</div>
+                                            </div>
+                                            <div className="flex items-center space-x-3 shrink-0">
+                                                <div className="flex items-center space-x-1">
+                                                    <span className="text-sm text-slate-500">播放</span>
+                                                    <input 
+                                                        type="number" 
+                                                        min="1" 
+                                                        value={song.targetPlays}
+                                                        onChange={(e) => updateSongPlays(song.id, e.target.value)}
+                                                        className="w-16 p-1 text-center border border-slate-300 rounded focus:ring-2 focus:ring-blue-500 focus:outline-none"
+                                                    />
+                                                    <span className="text-sm text-slate-500">次</span>
+                                                </div>
+                                                <button onClick={() => removeSong(song.id)} className="text-slate-400 hover:text-red-500 p-1">
+                                                    <IconTrash />
+                                                </button>
+                                            </div>
+                                        </div>
+                                    ))}
+                                </div>
+                            )}
+                        </div>
+
+                        {/* 右欄：時間區段與狀態 */}
+                        <div className="space-y-6">
+                            {/* 時間設定 */}
+                            <div className="bg-white p-6 rounded-2xl shadow-sm border border-slate-100">
+                                <div className="flex justify-between items-center mb-4">
+                                    <h2 className="text-xl font-bold text-slate-800">定時播放區段</h2>
+                                    <button onClick={addInterval} className="flex items-center text-sm bg-slate-100 text-slate-700 px-3 py-1.5 rounded-lg font-semibold hover:bg-slate-200 transition-colors">
+                                        <IconPlus />
+                                        <span className="ml-1">新增區段</span>
+                                    </button>
+                                </div>
+                                <div className="space-y-3">
+                                    {intervals.map((inv, index) => (
+                                        <div key={inv.id} className="flex items-center space-x-2 bg-slate-50 p-3 rounded-xl border border-slate-100">
+                                            <span className="text-slate-400 font-mono text-sm">{index + 1}.</span>
+                                            <input 
+                                                type="time" 
+                                                value={inv.start}
+                                                onChange={(e) => updateInterval(inv.id, 'start', e.target.value)}
+                                                className="flex-1 p-2 border border-slate-300 rounded-lg focus:ring-2 focus:ring-blue-500 focus:outline-none font-mono"
+                                            />
+                                            <span className="text-slate-400">至</span>
+                                            <input 
+                                                type="time" 
+                                                value={inv.end}
+                                                onChange={(e) => updateInterval(inv.id, 'end', e.target.value)}
+                                                className="flex-1 p-2 border border-slate-300 rounded-lg focus:ring-2 focus:ring-blue-500 focus:outline-none font-mono"
+                                            />
+                                            <button onClick={() => removeInterval(inv.id)} className="text-slate-400 hover:text-red-500 p-2 shrink-0" title="移除此區段">
+                                                <IconTrash />
+                                            </button>
+                                        </div>
+                                    ))}
+                                    {intervals.length === 0 && (
+                                        <div className="text-center py-4 text-slate-400">尚未設定任何時間區段。</div>
+                                    )}
+                                </div>
+                                <div className="mt-4 text-xs text-slate-400 bg-blue-50 p-3 rounded-lg border border-blue-100">
+                                    💡 系統會持續比對當前時間，若進入任一設定區段，便會開始依序播放清單；若離開區段將自動停止。
+                                </div>
+                            </div>
+
+                            {/* 狀態面板 */}
+                            <div className="bg-slate-800 p-6 rounded-2xl shadow-sm border border-slate-700 text-white">
+                                <h2 className="text-lg font-bold text-slate-300 mb-4">系統狀態</h2>
+                                <div className="space-y-4">
+                                    <div className="flex justify-between items-center border-b border-slate-700 pb-2">
+                                        <span className="text-slate-400">服務狀態</span>
+                                        <span className={`font-bold px-2 py-1 rounded text-sm ${serviceActive ? 'bg-emerald-500/20 text-emerald-400' : 'bg-slate-600 text-slate-300'}`}>
+                                            {systemStatus}
+                                        </span>
+                                    </div>
+                                    <div className="flex justify-between items-center pb-2">
+                                        <span className="text-slate-400 shrink-0 mr-4">現正播放</span>
+                                        <span className="font-semibold text-blue-300 truncate">
+                                            {nowPlayingName ? nowPlayingName : "無"}
+                                        </span>
+                                    </div>
+                                </div>
+                            </div>
+                        </div>
+
+                    </div>
+                </div>
+            );
+        };
+
+        const root = ReactDOM.createRoot(document.getElementById('root'));
+        root.render(<App />);
+    </script>
+</body>
+</html>
